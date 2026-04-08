@@ -1,0 +1,92 @@
+# Miji-Metrix — 에이전트별 서비스 (동일 이미지, 명령만 다름)
+#
+# 기본 기동 (상시): Redis + 실행기(executor) + 애널리스트 모니터(analyst_monitor) + 텔레그램 봇
+#   docker compose build && docker compose up -d
+#
+# 애널리스트 모니터 주기(초): 환경 변수 ANALYST_MONITOR_INTERVAL_SEC (기본 300)
+# 호스트에서 analyst cron을 쓰는 경우와 동시에 켜지 말 것.
+#
+# 배치 에이전트 (프로필 batch): 스캐너·애널리스트 — 종료 시 컨테이너는 멈춤(restart: no)
+#   docker compose --profile batch run --rm scanner
+#   docker compose --profile batch run --rm analyst
+# 주기 실행(cron) 예: scripts/crontab.example 의 [B] Docker 블록
+#
+# 컨테이너 간 Redis는 environment 의 REDIS_URL(redis://redis:6379/0)이 .env 의 localhost 를 덮어씁니다.
+
+x-miji-app: &miji-app
+  build: .
+  image: miji-metrix:latest
+  env_file:
+    - .env
+  environment:
+    REDIS_URL: redis://redis:6379/0
+  volumes:
+    - miji_data:/app/data
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: miji-metrix-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # --- 상시 에이전트 ---
+  executor:
+    <<: *miji-app
+    container_name: miji-metrix-executor
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["python", "agents/executor/executor.py"]
+    restart: unless-stopped
+
+  # 명령 봇(/balance, /scan): 장중 스케줄과 무관 — 사용자가 요청할 때만 동작. Redis 미기동이어도 잔고 조회 가능.
+  telegram_bot:
+    <<: *miji-app
+    container_name: miji-metrix-telegram
+    command: ["python", "-m", "common.telegram_balance_bot"]
+    restart: unless-stopped
+
+  # --- 배치 에이전트 (기본 up 에는 포함되지 않음; --profile batch) ---
+  scanner:
+    <<: *miji-app
+    container_name: miji-metrix-scanner
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["python", "agents/scanner/scanner.py"]
+    restart: "no"
+    profiles:
+      - batch
+
+  analyst:
+    <<: *miji-app
+    container_name: miji-metrix-analyst
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["python", "agents/analyst/analyst.py"]
+    restart: "no"
+    profiles:
+      - batch
+
+  analyst_monitor:
+    <<: *miji-app
+    container_name: miji-metrix-analyst-monitor
+    depends_on:
+      redis:
+        condition: service_healthy
+    command: ["python", "agents/analyst/analyst.py", "--monitor"]
+    restart: unless-stopped
+
+volumes:
+  redis_data:
+  miji_data:

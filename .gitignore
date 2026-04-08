@@ -1,0 +1,34 @@
+# 환경·비밀
+.env
+.env.local
+.env.*.local
+*.pem
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# IDE / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 런타임 산출물
+data/analyst_output.json
+data/executor_tier_state.json
+
+# 로그·캐시
+*.log
+logs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

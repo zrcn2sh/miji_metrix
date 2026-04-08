@@ -1,0 +1,9 @@
+alpaca-trade-api
+aiohttp
+yfinance
+lxml
+pandas
+google-generativeai
+redis
+python-dotenv
+python-telegram-bot>=21.0

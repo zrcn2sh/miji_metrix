@@ -1,0 +1,49 @@
+# Miji-Metrix — 스캐너·애널리스트 cron 예시 (미국 동부 ET, 월~금)
+#
+# 정책: 스캐너는 장 전·장중·장 마감 전 등 하루 3회 권장 (docs/POLICY.md).
+# 애널리스트: (권장) 상시 모니터 — python agents/analyst/analyst.py --monitor
+#   또는 Docker: docker compose --profile monitor up -d
+#   cron으로 애널리스트를 돌릴 필요 없음(중복). 스캐너만 아래처럼 스케줄하면 됨.
+# 배치 1회 실행만 쓸 때: 뉴스 중복 시 Gemini 생략(POLICY §4.2).
+#
+# 설치: crontab -e 로 아래 블록 중 하나만 골라 붙이고,
+#       /path/to/miji-metrix 를 실제 클론 경로로 바꾼다.
+#       mkdir -p /path/to/miji-metrix/logs
+#
+# 주의: 조기 종료일·휴장일에는 시각이 의미와 맞지 않을 수 있음.
+
+# =============================================================================
+# [A] venv 직접 사용 (Docker 안 씀)
+# =============================================================================
+#
+# SHELL=/bin/bash
+# PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# CRON_TZ=America/New_York
+#
+# 스캐너: 08:30, 12:45, 15:00 ET
+# 30 8 * * 1-5 cd /path/to/miji-metrix && ./scripts/run_scanner.sh >> /path/to/miji-metrix/logs/scanner.log 2>&1
+# 45 12 * * 1-5 cd /path/to/miji-metrix && ./scripts/run_scanner.sh >> /path/to/miji-metrix/logs/scanner.log 2>&1
+# 0 15 * * 1-5 cd /path/to/miji-metrix && ./scripts/run_scanner.sh >> /path/to/miji-metrix/logs/scanner.log 2>&1
+#
+# (선택) 애널리스트 1회 배치 — 모니터 프로세스를 안 쓸 때만
+# 45 8 * * 1-5 cd /path/to/miji-metrix && ./scripts/run_analyst.sh >> /path/to/miji-metrix/logs/analyst.log 2>&1
+# ...
+
+# =============================================================================
+# [B] Docker Compose (프로젝트 루트에서 compose, Redis 컨테이너 사용)
+# =============================================================================
+# 상시 스택: docker compose up -d
+# 애널리스트 모니터까지: docker compose --profile monitor up -d
+# (analyst_monitor 컨테이너가 떠 있으면 아래 analyst cron 줄은 쓰지 말 것)
+#
+# SHELL=/bin/bash
+# PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# CRON_TZ=America/New_York
+#
+# 스캐너만 cron (배치 1회)
+# 30 8 * * 1-5 cd /path/to/miji-metrix && docker compose --profile batch run --rm scanner >> /path/to/miji-metrix/logs/docker-scanner.log 2>&1
+# 45 12 * * 1-5 cd /path/to/miji-metrix && docker compose --profile batch run --rm scanner >> /path/to/miji-metrix/logs/docker-scanner.log 2>&1
+# 0 15 * * 1-5 cd /path/to/miji-metrix && docker compose --profile batch run --rm scanner >> /path/to/miji-metrix/logs/docker-scanner.log 2>&1
+#
+# (선택) 애널리스트 배치 1회만 — 모니터 서비스를 안 쓸 때만
+# docker compose --profile batch run --rm analyst >> .../docker-analyst.log 2>&1
