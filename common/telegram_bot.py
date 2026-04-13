@@ -22,13 +22,14 @@ def format_miji_report(
     position_pnls: (심볼, 종목별 미실현 수익률%) 튜플 목록.
     portfolio_unrealized_pct: 보유 전체 기준 미실현 수익률(%). 보유 없으면 None.
     """
-    lines: list[str] = ["[Miji-Metrix Report]", ""]
+    _ = buying_power  # executor 보고에서는 매수가능(buying power)을 노출하지 않음
+    lines: list[str] = ["[Miji-Metrix][EXECUTOR] Report", ""]
     for ex in execution_lines:
         lines.append(ex)
         lines.append("")
     lines.append("────────")
-    lines.append(f"잔고: ${equity:,.0f}")
-    lines.append(f"매수가능: ${buying_power:,.0f}")
+    # 정수 반올림(,.0f) 때문에 소폭 변동이 모두 같은 숫자로 보일 수 있어 소수 2자리로 표시한다.
+    lines.append(f"잔고: ${equity:,.2f}")
     if portfolio_unrealized_pct is None:
         lines.append("수익률: — (보유 없음)")
     else:

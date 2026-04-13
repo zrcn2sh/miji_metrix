@@ -1,4 +1,4 @@
-"""매수 후 Redis 쿨다운 (`last_trade:{ticker}`) 및 스캐너 추천 종목 (`target_stocks`)."""
+"""매수/매도 쿨다운 및 스캐너 추천 종목 Redis 유틸."""
 
 from __future__ import annotations
 
@@ -33,6 +33,11 @@ def _cooldown_sec() -> int:
     return int(os.environ.get("LAST_TRADE_COOLDOWN_SEC", "3600"))
 
 
+def _sell_cooldown_sec() -> int:
+    load_project_env()
+    return int(os.environ.get("LAST_SELL_COOLDOWN_SEC", "10800"))
+
+
 def _client() -> redis.Redis:
     global _redis
     if _redis is None:
@@ -44,6 +49,14 @@ def _client() -> redis.Redis:
 
 def last_trade_key(ticker: str) -> str:
     return f"last_trade:{ticker.strip().upper()}"
+
+
+def last_sell_key(ticker: str) -> str:
+    return f"last_sell:{ticker.strip().upper()}"
+
+
+def first_buy_ts_key(ticker: str) -> str:
+    return f"position:first_buy_ts:{ticker.strip().upper()}"
 
 
 def _norm_symbol(s: str) -> str:
@@ -100,6 +113,53 @@ def is_buy_cooldown_active(ticker: str) -> bool:
     except Exception as e:
         logger.warning("Redis 쿨다운 조회 실패(쿨다운 없음으로 처리): %s", e)
         return False
+
+
+def record_sell_success(ticker: str) -> None:
+    """전량 매도 성공 직후 호출. 재진입 방지용 매도 쿨다운 TTL 기록."""
+    try:
+        _client().set(last_sell_key(ticker), "1", ex=_sell_cooldown_sec())
+    except Exception as e:
+        logger.warning("Redis last_sell 기록 실패: %s", e)
+
+
+def is_sell_cooldown_active(ticker: str) -> bool:
+    """최근 매도 직후 재진입 쿨다운 중이면 True."""
+    try:
+        return bool(_client().exists(last_sell_key(ticker)))
+    except Exception as e:
+        logger.warning("Redis 매도 쿨다운 조회 실패(쿨다운 없음으로 처리): %s", e)
+        return False
+
+
+def mark_position_entry_if_absent(ticker: str) -> None:
+    """최초 진입 시각(unix ts)을 없을 때만 기록."""
+    try:
+        _client().set(first_buy_ts_key(ticker), str(int(__import__("time").time())), nx=True)
+    except Exception as e:
+        logger.warning("Redis 최초 진입 시각 기록 실패: %s", e)
+
+
+def clear_position_entry(ticker: str) -> None:
+    """포지션 종료 후 최초 진입 시각 키 삭제."""
+    try:
+        _client().delete(first_buy_ts_key(ticker))
+    except Exception as e:
+        logger.warning("Redis 최초 진입 시각 삭제 실패: %s", e)
+
+
+def get_position_entry_age_sec(ticker: str) -> int | None:
+    """최초 진입 후 경과 초. 없거나 오류면 None."""
+    try:
+        v = _client().get(first_buy_ts_key(ticker))
+        if not v:
+            return None
+        ts = int(str(v))
+        now = int(__import__("time").time())
+        return max(0, now - ts)
+    except Exception as e:
+        logger.warning("Redis 최초 진입 시각 조회 실패: %s", e)
+        return None
 
 
 def analyst_title_hash_key(symbol: str) -> str:

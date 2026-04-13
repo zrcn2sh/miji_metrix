@@ -4,7 +4,7 @@
 # Miji-Metrix 스캐너 — 미국 동부(ET) 정규장 기준 하루 3회
 #
 # 정규장: 월~금 09:30–16:00 (NYSE/NASDAQ)
-#   - 장 시작 1시간 전  → 08:30 ET
+#   - 장 시작 30분 전   → 09:00 ET
 #   - 장 중간(세션 중점) → 12:45 ET  (09:30 + 3h15m)
 #   - 장 마감 1시간 전   → 15:00 ET
 #
@@ -15,8 +15,6 @@
 
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-CRON_TZ=America/New_York
 
-30 8 * * 1-5 cd /path/to/miji-metrix && ./scripts/run_scanner.sh >> /path/to/miji-metrix/logs/scanner.log 2>&1
-45 12 * * 1-5 cd /path/to/miji-metrix && ./scripts/run_scanner.sh >> /path/to/miji-metrix/logs/scanner.log 2>&1
-0 15 * * 1-5 cd /path/to/miji-metrix && ./scripts/run_scanner.sh >> /path/to/miji-metrix/logs/scanner.log 2>&1
+# 권장: cron은 15분마다 호출하고, ET 슬롯은 run_scanner_when_et.sh 가 판정
+*/15 * * * 1-5 cd /path/to/miji-metrix && ./scripts/run_scanner_when_et.sh >> /path/to/miji-metrix/logs/scanner.log 2>&1

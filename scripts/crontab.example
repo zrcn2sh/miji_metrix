@@ -1,6 +1,7 @@
 # Miji-Metrix — 스캐너·애널리스트 cron 예시 (미국 동부 ET, 월~금)
 #
 # 정책: 스캐너는 장 전·장중·장 마감 전 등 하루 3회 권장 (docs/POLICY.md).
+# 권장: cron의 시간대 해석(CRON_TZ)에 의존하지 말고 ET 게이트 스크립트 사용.
 # 애널리스트: (권장) 상시 모니터 — python agents/analyst/analyst.py --monitor
 #   또는 Docker: docker compose --profile monitor up -d
 #   cron으로 애널리스트를 돌릴 필요 없음(중복). 스캐너만 아래처럼 스케줄하면 됨.
@@ -18,12 +19,11 @@
 #
 # SHELL=/bin/bash
 # PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-# CRON_TZ=America/New_York
 #
-# 스캐너: 08:30, 12:45, 15:00 ET
-# 30 8 * * 1-5 cd /path/to/miji-metrix && ./scripts/run_scanner.sh >> /path/to/miji-metrix/logs/scanner.log 2>&1
-# 45 12 * * 1-5 cd /path/to/miji-metrix && ./scripts/run_scanner.sh >> /path/to/miji-metrix/logs/scanner.log 2>&1
-# 0 15 * * 1-5 cd /path/to/miji-metrix && ./scripts/run_scanner.sh >> /path/to/miji-metrix/logs/scanner.log 2>&1
+# 스캐너: ET 슬롯(09:00, 12:45, 15:00)에서만 실행
+# - cron은 15분마다 호출하고, 실제 실행 여부는 scripts/run_scanner_when_et.sh 가 ET로 판정
+# - SCANNER_ET_SLOTS="09:00,12:45,15:00" (기본값과 같으면 생략 가능)
+# */15 * * * 1-5 cd /path/to/miji-metrix && ./scripts/run_scanner_when_et.sh >> /path/to/miji-metrix/logs/scanner.log 2>&1
 #
 # (선택) 애널리스트 1회 배치 — 모니터 프로세스를 안 쓸 때만
 # 45 8 * * 1-5 cd /path/to/miji-metrix && ./scripts/run_analyst.sh >> /path/to/miji-metrix/logs/analyst.log 2>&1
@@ -38,12 +38,9 @@
 #
 # SHELL=/bin/bash
 # PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-# CRON_TZ=America/New_York
 #
-# 스캐너만 cron (배치 1회)
-# 30 8 * * 1-5 cd /path/to/miji-metrix && docker compose --profile batch run --rm scanner >> /path/to/miji-metrix/logs/docker-scanner.log 2>&1
-# 45 12 * * 1-5 cd /path/to/miji-metrix && docker compose --profile batch run --rm scanner >> /path/to/miji-metrix/logs/docker-scanner.log 2>&1
-# 0 15 * * 1-5 cd /path/to/miji-metrix && docker compose --profile batch run --rm scanner >> /path/to/miji-metrix/logs/docker-scanner.log 2>&1
+# 스캐너만 cron (ET 슬롯 게이트)
+# */15 * * * 1-5 cd /path/to/miji-metrix && ./scripts/run_scanner_when_et.sh >> /path/to/miji-metrix/logs/docker-scanner.log 2>&1
 #
 # (선택) 애널리스트 배치 1회만 — 모니터 서비스를 안 쓸 때만
 # docker compose --profile batch run --rm analyst >> .../docker-analyst.log 2>&1

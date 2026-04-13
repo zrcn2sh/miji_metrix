@@ -97,6 +97,27 @@ def meaningful_news_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _normalize_title_for_dedup(title: str) -> str:
+    t = re.sub(r"\s+", " ", str(title).strip().lower())
+    t = re.sub(r"[^a-z0-9 ]+", "", t)
+    return t
+
+
+def deduplicate_news_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """제목 기준 유사 중복 뉴스를 제거(첫 항목 유지)."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for n in items:
+        key = _normalize_title_for_dedup(str(n.get("title") or ""))
+        if not key:
+            key = str(n.get("title") or "").strip().lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(n)
+    return out
+
+
 def compute_title_hash_from_items(items: list[dict[str, Any]]) -> str:
     """제목만 정렬 후 합쳐 SHA256."""
     titles = sorted(str(x.get("title") or "").strip() for x in items)
@@ -268,6 +289,28 @@ def _score_to_float(val: Any) -> float:
         return 0.0
 
 
+def _score_ema_alpha() -> float:
+    load_project_env()
+    raw = os.environ.get("ANALYST_SCORE_EMA_ALPHA", "0.3").strip()
+    try:
+        a = float(raw)
+    except ValueError:
+        a = 0.3
+    return max(0.0, min(1.0, a))
+
+
+def smooth_score_with_previous(score: float, previous_row: dict[str, Any] | None) -> float:
+    if not previous_row:
+        return score
+    prev = previous_row.get("ai_score")
+    try:
+        p = float(prev)
+    except (TypeError, ValueError):
+        return score
+    alpha = _score_ema_alpha()
+    return (alpha * score) + ((1.0 - alpha) * p)
+
+
 def fetch_alpaca_holdings_sync() -> set[str]:
     load_project_env()
     api = REST()
@@ -290,6 +333,7 @@ class TickerDecision:
     skipped_cooldown: bool = False
     skipped_no_news: bool = False
     skipped_duplicate_news: bool = False
+    gemini_invoked: bool = False
 
 
 def _decision_to_dict(d: TickerDecision) -> dict[str, Any]:
@@ -326,6 +370,7 @@ async def analyze_ticker(
             skipped_cooldown=True,
             skipped_no_news=False,
             skipped_duplicate_news=False,
+            gemini_invoked=False,
         )
 
     log = logging.getLogger("miji_metrix.analyst")
@@ -337,7 +382,7 @@ async def analyze_ticker(
             if holding:
                 pos_val = await asyncio.to_thread(get_position_market_value_usd, sym_alpaca)
 
-            meaningful = meaningful_news_items(news_items)
+            meaningful = deduplicate_news_items(meaningful_news_items(news_items))
             if not meaningful:
                 return TickerDecision(
                     symbol=sym_alpaca,
@@ -353,6 +398,7 @@ async def analyze_ticker(
                     skipped_cooldown=False,
                     skipped_no_news=True,
                     skipped_duplicate_news=False,
+                    gemini_invoked=False,
                 )
 
             title_hash = compute_title_hash_from_items(meaningful)
@@ -373,6 +419,7 @@ async def analyze_ticker(
                     skipped_cooldown=False,
                     skipped_no_news=True,
                     skipped_duplicate_news=True,
+                    gemini_invoked=False,
                 )
 
             news_for_gemini = to_gemini_news_list(meaningful)
@@ -386,6 +433,7 @@ async def analyze_ticker(
                 previous=previous_row,
             )
             score = _score_to_float(parsed.get("score"))
+            score = smooth_score_with_previous(score, previous_row)
             reason = str(parsed.get("reason") or "").strip()
             ai_act = parsed.get("action")
             ai_act_s = str(ai_act).strip().upper() if ai_act is not None else None
@@ -406,6 +454,7 @@ async def analyze_ticker(
                 skipped_cooldown=False,
                 skipped_no_news=False,
                 skipped_duplicate_news=False,
+                gemini_invoked=True,
             )
         except Exception as e:
             pv_e = None
@@ -428,6 +477,7 @@ async def analyze_ticker(
                 skipped_cooldown=False,
                 skipped_no_news=False,
                 skipped_duplicate_news=False,
+                gemini_invoked=False,
             )
 
 
@@ -457,6 +507,36 @@ def _configure_gemini_news_summary() -> tuple[genai.GenerativeModel, str]:
         system_instruction=NEWS_SUMMARY_SYSTEM,
     )
     return model, model_name
+
+
+def trigger_executor_on_analyst_enabled() -> bool:
+    """EXECUTOR_TRIGGER_ON_ANALYST=0|false|no|off 이면 분석 종료 후 실행기 트리거를 끈다."""
+    load_project_env()
+    v = os.environ.get("EXECUTOR_TRIGGER_ON_ANALYST", "true").strip().lower()
+    return v not in ("0", "false", "no", "off")
+
+
+async def _trigger_executor_after_analysis_once(
+    output_path: Path,
+    *,
+    log: logging.Logger,
+) -> None:
+    """분석 결과 저장 직후 실행기 주문 단계를 1회 트리거."""
+    if not trigger_executor_on_analyst_enabled():
+        return
+    if not ignore_market_hours_for_agents():
+        ok, reason = agents_should_run_now_et()
+        if not ok:
+            log.info("분석 후 실행기 트리거 생략(장외): %s", reason)
+            return
+    try:
+        from agents.executor.executor import run_orders_then_report, run_risk_once_then_report
+
+        await run_orders_then_report(output_path)
+        await run_risk_once_then_report(output_path)
+        log.info("분석 후 실행기 트리거 완료")
+    except Exception as e:
+        log.warning("분석 후 실행기 트리거 실패: %s", e)
 
 
 def summarize_ticker_news_korean_sync(
@@ -504,7 +584,7 @@ def summarize_ticker_news_korean_sync(
 
 
 def build_telegram_summary(decisions: list[TickerDecision]) -> str:
-    lines = ["[Miji-Metrix] 분석 결과"]
+    lines = ["[Miji-Metrix][ANALYST] 분석 결과"]
     for d in decisions:
         if d.error:
             lines.append(f"• {d.symbol}: 오류 — {d.error[:200]}")
@@ -576,7 +656,7 @@ async def run_analysis(
 
     if lifecycle:
         await _lifecycle_msg(
-            "[Miji-Metrix] 애널리스트 시작\n"
+            "[Miji-Metrix][ANALYST] 시작\n"
             f"티커 {len(tickers)}개 (Redis·보유 합집합 기준)",
         )
 
@@ -648,8 +728,6 @@ async def run_analysis(
             json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        outcome = "ok"
-
         if send_telegram:
             try:
                 if telegram_only_if_gemini and not any_decision_invoked_gemini(decisions):
@@ -659,6 +737,9 @@ async def run_analysis(
                     await send_telegram_message(msg)
             except Exception as e:
                 log.warning("텔레그램 전송 실패: %s", e)
+
+        await _trigger_executor_after_analysis_once(out_path, log=log)
+        outcome = "ok"
 
         return payload
     except BaseException as e:
@@ -671,7 +752,7 @@ async def run_analysis(
             err_s = str(analysis_exc)[:500]
             try:
                 await send_telegram_message(
-                    "[Miji-Metrix] 애널리스트 종료 (비정상)\n"
+                    "[Miji-Metrix][ANALYST] 종료 (비정상)\n"
                     f"{type(analysis_exc).__name__}: {err_s}",
                 )
             except Exception as e:
@@ -679,7 +760,7 @@ async def run_analysis(
         elif outcome == "empty":
             try:
                 await send_telegram_message(
-                    "[Miji-Metrix] 애널리스트 종료\n"
+                    "[Miji-Metrix][ANALYST] 종료\n"
                     "분석 대상 없음 — Gemini·뉴스 호출 생략.",
                 )
             except Exception as e:
@@ -690,7 +771,7 @@ async def run_analysis(
             if n_err:
                 line += f" (오류 {n_err}건)"
             try:
-                await send_telegram_message(f"[Miji-Metrix] 애널리스트 종료\n{line}")
+                await send_telegram_message(f"[Miji-Metrix][ANALYST] 종료\n{line}")
             except Exception as e:
                 log.warning("텔레그램 전송 실패: %s", e)
 

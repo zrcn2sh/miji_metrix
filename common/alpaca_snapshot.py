@@ -62,8 +62,30 @@ def portfolio_unrealized_pct(positions: list[Any]) -> float | None:
     return (total_upl / total_cost) * 100.0
 
 
+def position_current_price_usd(pos: Any) -> float | None:
+    """종목 현재가(USD). Alpaca `current_price` 우선, 없으면 market_value/qty."""
+    try:
+        cp = getattr(pos, "current_price", None)
+        if cp is not None:
+            v = float(cp)
+            if v > 0:
+                return v
+    except (TypeError, ValueError):
+        pass
+    try:
+        mv = float(getattr(pos, "market_value", None) or 0)
+        q = float(getattr(pos, "qty", None) or 0)
+        if q != 0:
+            v = abs(mv / q)
+            if v > 0:
+                return v
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
 def format_portfolio_status_message() -> str:
-    """Alpaca 동기 조회. 잔고·포트폴리오 수익률·종목별 수익률·평가액."""
+    """Alpaca 동기 조회. 잔고·포트폴리오 미실현 수익률·종목별 현재가·수량·손익."""
     from .env_util import load_project_env
 
     load_project_env()
@@ -72,14 +94,14 @@ def format_portfolio_status_message() -> str:
     positions = list(api.list_positions())
     pup = portfolio_unrealized_pct(positions)
     lines: list[str] = [
-        "[Miji-Metrix] 보유·잔고",
+        "[Miji-Metrix] 보유·잔고 (조회 시점·현재가 기준)",
         "",
-        f"잔고: ${eq:,.0f}",
+        f"잔고(Equity): ${eq:,.2f}",
     ]
     if pup is None:
-        lines.append("수익률: — (보유 없음)")
+        lines.append("포트폴리오 수익률: — (보유 없음)")
     else:
-        lines.append(f"수익률: {pup:+.2f}% (포트폴리오 미실현)")
+        lines.append(f"포트폴리오 수익률: {pup:+.2f}% (원가 대비 미실현, 현재 시세 반영)")
     lines.append("")
     if not positions:
         lines.append("보유 종목: 없음")
@@ -89,10 +111,15 @@ def format_portfolio_status_message() -> str:
             sym = str(getattr(p, "symbol", "") or "")
             if not sym:
                 continue
-            mv = float(getattr(p, "market_value", 0) or 0)
-            pct = position_unrealized_pct(p)
+            try:
+                q = float(getattr(p, "qty", 0) or 0)
+            except (TypeError, ValueError):
+                q = 0.0
             upl = float(getattr(p, "unrealized_pl", 0) or 0)
+            pct = position_unrealized_pct(p)
+            px = position_current_price_usd(p)
+            px_s = f"${px:,.2f}" if px is not None else "—"
             lines.append(
-                f"  · {sym}  수익률 {pct:+.1f}%  평가 ${mv:,.0f}  미실현 ${upl:+,.0f}",
+                f"  · {sym}  현재가 {px_s}  수량 {q:+.3f}  수익률 {pct:+.1f}%  미실현손익 ${upl:+,.2f}",
             )
     return "\n".join(lines)

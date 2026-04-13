@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import sys
+import time
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,15 @@ from common.alpaca_snapshot import (
 from common.env_util import load_project_env
 from common.logger import setup_logging
 from common.telegram_bot import send_miji_report
-from common.trade_redis import is_buy_cooldown_active, record_buy_success
+from common.trade_redis import (
+    clear_position_entry,
+    get_position_entry_age_sec,
+    is_buy_cooldown_active,
+    is_sell_cooldown_active,
+    mark_position_entry_if_absent,
+    record_buy_success,
+    record_sell_success,
+)
 from common.us_market_hours import (
     agents_should_run_now_et,
     ignore_market_hours_for_agents,
@@ -40,14 +49,12 @@ ANALYST_OUTPUT_PATH = PROJECT_ROOT / "data" / "analyst_output.json"
 TIER_STATE_PATH = PROJECT_ROOT / "data" / "executor_tier_state.json"
 
 # 가변 매수: AI 점수(70~100) ≈ 달러 notional (예: 80점 → $80)
-SCORE_MIN_BUY = 70.0
 SCORE_MAX_BUY = 100.0
 
 # 리스크·익절 (%)
 STOP_LOSS_PCT = -5.0
 PARTIAL_TP_PCT = 7.0
 FULL_TP_PCT = 15.0
-ANALYST_EXIT_SCORE_LT = 40.0
 PARTIAL_TP_FRACTION = 0.5
 
 # 추가 매수 허용: 보유 포지션 시가총액이 이 값(USD) 이하일 때만
@@ -56,9 +63,66 @@ MAX_ADD_POSITION_USD = 300.0
 # Alpaca notional 최소(분할 매수 일반 규칙에 맞춤)
 MIN_BUY_NOTIONAL_USD = 1.0
 
+# 로그·텔레그램 주문 줄에 표시할 수량 소수 자릿수(실제 체결 수량은 Alpaca 값 그대로)
+QTY_DISPLAY_DECIMALS = 3
+
 MONITOR_INTERVAL_SEC = 60
+ORDER_FILL_POLL_SEC_DEFAULT = 5.0
+ORDER_FILL_TIMEOUT_SEC_DEFAULT = 120.0
 
 logger = logging.getLogger("miji_metrix.executor")
+
+
+def _env_float(name: str, default: float, min_value: float | None = None) -> float:
+    load_project_env()
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError:
+        return default
+    if min_value is not None:
+        val = max(min_value, val)
+    return val
+
+
+def _env_int(name: str, default: int, min_value: int | None = None) -> int:
+    load_project_env()
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+    except ValueError:
+        return default
+    if min_value is not None:
+        val = max(min_value, val)
+    return val
+
+
+def score_min_new_buy() -> float:
+    return _env_float("ANALYST_NEW_BUY_SCORE_MIN", 78.0)
+
+
+def score_min_add_buy() -> float:
+    return _env_float("ANALYST_ADD_BUY_SCORE_MIN", 82.0)
+
+
+def analyst_exit_score_lt() -> float:
+    return _env_float("ANALYST_EXIT_SCORE_LT", 30.0)
+
+
+def min_hold_sec_for_ai_sell() -> int:
+    return _env_int("EXECUTOR_MIN_HOLD_SEC_FOR_AI_SELL", 7200, min_value=0)
+
+
+def buy_confirmation_needed() -> int:
+    return _env_int("EXECUTOR_BUY_CONFIRMATION_COUNT", 2, min_value=1)
+
+
+def sell_confirmation_needed() -> int:
+    return _env_int("EXECUTOR_SELL_CONFIRMATION_COUNT", 2, min_value=1)
 
 
 def executor_buys_disabled() -> bool:
@@ -109,9 +173,15 @@ def _company_name_sync(symbol_upper: str) -> str:
 
 
 def _fmt_qty(q: float) -> str:
-    if q is None or q <= 0:
-        return "—"
-    s = f"{q:.8f}".rstrip("0").rstrip(".")
+    if q is None:
+        return "0"
+    aq = abs(float(q))
+    if aq == 0:
+        return "0"
+    aq = round(aq, QTY_DISPLAY_DECIMALS)
+    if aq == 0:
+        return "0"
+    s = f"{aq:.{QTY_DISPLAY_DECIMALS}f}".rstrip("0").rstrip(".")
     return s or "—"
 
 
@@ -123,8 +193,9 @@ def _order_filled_qty_usd(order: Any) -> tuple[float, float]:
         q = float(fq) if fq is not None else 0.0
     except (TypeError, ValueError):
         fp, q = 0.0, 0.0
-    if fp > 0 and q > 0:
-        return q, fp * q
+    if fp > 0 and q != 0:
+        aq = abs(q)
+        return aq, fp * aq
     n = getattr(order, "notional", None)
     if n is not None:
         try:
@@ -132,6 +203,93 @@ def _order_filled_qty_usd(order: Any) -> tuple[float, float]:
         except (TypeError, ValueError):
             pass
     return 0.0, 0.0
+
+
+def _order_id(order: Any) -> str:
+    if order is None:
+        return ""
+    if isinstance(order, dict):
+        return str(order.get("id") or "").strip()
+    return str(getattr(order, "id", "") or "").strip()
+
+
+def _order_status(order: Any) -> str:
+    if order is None:
+        return ""
+    if isinstance(order, dict):
+        return str(order.get("status") or "").strip().lower()
+    return str(getattr(order, "status", "") or "").strip().lower()
+
+
+def _order_fill_poll_sec() -> float:
+    load_project_env()
+    raw = os.environ.get("EXECUTOR_ORDER_FILL_POLL_SEC", "").strip()
+    if not raw:
+        return ORDER_FILL_POLL_SEC_DEFAULT
+    try:
+        v = float(raw)
+        return max(1.0, v)
+    except ValueError:
+        return ORDER_FILL_POLL_SEC_DEFAULT
+
+
+def _order_fill_timeout_sec() -> float:
+    load_project_env()
+    raw = os.environ.get("EXECUTOR_ORDER_FILL_TIMEOUT_SEC", "").strip()
+    if not raw:
+        return ORDER_FILL_TIMEOUT_SEC_DEFAULT
+    try:
+        v = float(raw)
+        return max(5.0, v)
+    except ValueError:
+        return ORDER_FILL_TIMEOUT_SEC_DEFAULT
+
+
+def _wait_order_terminal(api: REST, order: Any) -> tuple[str, Any]:
+    """
+    주문 상태를 폴링하여 최종 상태를 확인.
+    반환 status:
+      filled | partially_filled | canceled | expired | rejected | suspended
+      accepted(타임아웃 포함 진행중) | unknown | error
+    """
+    oid = _order_id(order)
+    if not oid:
+        return "unknown", order
+    timeout_sec = _order_fill_timeout_sec()
+    poll_sec = _order_fill_poll_sec()
+    deadline = time.monotonic() + timeout_sec
+    latest = order
+    latest_status = _order_status(latest)
+    terminal = {"filled", "canceled", "expired", "rejected", "suspended"}
+    while True:
+        if latest_status in terminal:
+            return latest_status, latest
+        if latest_status == "partially_filled":
+            # 부분 체결도 중요한 결과이므로 즉시 보고한다.
+            return latest_status, latest
+        if time.monotonic() >= deadline:
+            return (latest_status or "accepted"), latest
+        time.sleep(poll_sec)
+        try:
+            latest = api.get_order(oid)
+            latest_status = _order_status(latest)
+        except Exception:
+            return "error", latest
+
+
+def _buy_result_line(symbol: str, status: str, order: Any) -> str:
+    q, usd = _order_filled_qty_usd(order)
+    if status in ("filled", "partially_filled") and (q > 0 or usd > 0):
+        return _format_executed_buy_line(symbol, order)
+    return ""
+
+
+def _sell_result_line(symbol: str, status: str, order: Any, note: str = "") -> str:
+    q, usd = _order_filled_qty_usd(order)
+    if status in ("filled", "partially_filled") and (q > 0 or usd > 0):
+        base = _format_executed_sell_line(symbol, q, usd)
+        return f"{base} · {note}" if note else base
+    return ""
 
 
 def _format_executed_buy_line(symbol: str, order: Any) -> str:
@@ -158,7 +316,9 @@ def load_analyst_decisions(path: Path) -> list[dict[str, Any]]:
 
 
 def get_analyst_ai_score(symbol: str, path: Path) -> float | None:
-    """최신 analyst JSON에서 해당 심볼의 ai_score. 뉴스 없음 스킵이면 None (청산 판단에 미사용)."""
+    """최신 analyst JSON에서 해당 심볼의 ai_score.
+    뉴스 없음·쿨다운 생략·분석 오류 행은 None (청산 판단 미사용; 매수 실행 스킵과 동일 기준).
+    이때 JSON에는 ai_score=0.0이 들어갈 수 있어, 숫자만으로는 '미평가'와 구분할 수 없다."""
     if path.resolve() == ANALYST_OUTPUT_PATH.resolve():
         if not snapshot_valid_for_same_day_trading_session(path):
             return None
@@ -166,8 +326,20 @@ def get_analyst_ai_score(symbol: str, path: Path) -> float | None:
     for row in load_analyst_decisions(path):
         if str(row.get("symbol") or "").strip().upper() != want:
             continue
+        # 명시 플래그가 있으면 Gemini 실제 호출분만 점수 청산에 사용.
+        # (legacy JSON 호환: 플래그가 없으면 기존 휴리스틱으로 판정)
+        if "gemini_invoked" in row and not bool(row.get("gemini_invoked")):
+            return None
         if row.get("skipped_no_news"):
             return None
+        if row.get("skipped_cooldown"):
+            return None
+        if row.get("error"):
+            return None
+        if "gemini_invoked" not in row:
+            # 과거 스냅샷 대응: 실제 분석 결과로 보이는 경우만 허용
+            if row.get("ai_action_in_json") is None:
+                return None
         v = row.get("ai_score")
         if v is None:
             return None
@@ -192,17 +364,18 @@ def infer_trade_signal(row: dict[str, Any]) -> str:
     return "WAIT"
 
 
-def buy_notional_from_ai_score(ai_score: Any) -> float | None:
-    """70~100 점을 달러 금액으로 매핑. None/비정상 시 None."""
+def buy_notional_from_ai_score(ai_score: Any, signal: str) -> float | None:
+    """신호별 히스테리시스 문턱을 적용해 달러 notional을 계산."""
     if ai_score is None:
         return None
     try:
         s = float(ai_score)
     except (TypeError, ValueError):
         return None
-    if s < SCORE_MIN_BUY:
+    need = score_min_add_buy() if signal == "ADD_BUY" else score_min_new_buy()
+    if s < need:
         return None
-    return max(SCORE_MIN_BUY, min(SCORE_MAX_BUY, s))
+    return max(need, min(SCORE_MAX_BUY, s))
 
 
 def _effective_buy_notional(api: REST, desired: float) -> tuple[float | None, float]:
@@ -224,23 +397,31 @@ def _submit_buy_notional_capped(
     notional: float,
     lines: list[str],
 ) -> Any | None:
-    """현금 잔고를 넘지 않도록 notional을 줄여 시장가 매수. 불가면 lines에 사유만 남기고 None."""
+    """현금 상한 notional로 시장가 매수. 기준가는 로그용(추정 수량 계산)으로만 사용."""
     eff, cash_snap = _effective_buy_notional(api, notional)
     if eff is None:
-        lines.append(
-            f"{symbol} 매수 스킵 (현금 ${cash_snap:,.0f}, "
-            f"AI 주문 ${notional:,.0f} 반영 불가 — 최소 ${MIN_BUY_NOTIONAL_USD:.0f} 이상 필요)",
-        )
         return None
-    if eff < notional:
-        lines.append(
-            f"{symbol} 매수액 ${notional:,.0f} → ${eff:,.0f} (현금 상한 ${cash_snap:,.0f})",
-        )
+    _ = cash_snap
     if submit_buys_only_when_market_open():
         open_ok, open_msg = _alpaca_regular_session_open(api)
         if not open_ok:
-            lines.append(f"{symbol} 실행결과: {open_msg} — 매수 미실행")
+            _ = open_msg
             return None
+    px: float | None = None
+    try:
+        t = api.get_latest_trade(symbol)
+        px = float(getattr(t, "price", 0) or 0)
+    except Exception:
+        px = None
+    if not px or px <= 0:
+        try:
+            q = api.get_latest_quote(symbol)
+            ask = float(getattr(q, "askprice", 0) or 0)
+            bid = float(getattr(q, "bidprice", 0) or 0)
+            px = ask if ask > 0 else (bid if bid > 0 else None)
+        except Exception:
+            px = None
+    _ = px
     return api.submit_order(
         symbol=symbol,
         notional=eff,
@@ -250,16 +431,53 @@ def _submit_buy_notional_capped(
     )
 
 
+def _submit_sell_qty_market(
+    api: REST,
+    symbol: str,
+    qty: float,
+    lines: list[str],
+) -> Any | None:
+    """시장가 매도 주문을 수량으로 명시 전송."""
+    sqty = abs(float(qty))
+    if sqty <= 0:
+        return None
+    return api.submit_order(
+        symbol=symbol,
+        qty=sqty,
+        side="sell",
+        type="market",
+        time_in_force="day",
+    )
+
+
+def _has_open_order(api: REST, symbol: str, side: str) -> bool:
+    """같은 심볼/방향의 미체결(open) 주문이 있으면 True."""
+    try:
+        orders = api.list_orders(status="open", limit=200)
+    except Exception:
+        return False
+    want_sym = symbol.strip().upper()
+    want_side = side.strip().lower()
+    for o in orders:
+        osym = str(getattr(o, "symbol", "") or "").strip().upper()
+        oside = str(getattr(o, "side", "") or "").strip().lower()
+        if osym == want_sym and oside == want_side:
+            return True
+    return False
+
+
 def _load_tier_state() -> dict[str, Any]:
     if not TIER_STATE_PATH.is_file():
-        return {"partial_tp_done": {}}
+        return {"partial_tp_done": {}, "signal_confirm": {}}
     try:
         data = json.loads(TIER_STATE_PATH.read_text(encoding="utf-8"))
         if "partial_tp_done" not in data or not isinstance(data["partial_tp_done"], dict):
             data["partial_tp_done"] = {}
+        if "signal_confirm" not in data or not isinstance(data["signal_confirm"], dict):
+            data["signal_confirm"] = {}
         return data
     except (json.JSONDecodeError, OSError):
-        return {"partial_tp_done": {}}
+        return {"partial_tp_done": {}, "signal_confirm": {}}
 
 
 def _save_tier_state(state: dict[str, Any]) -> None:
@@ -271,6 +489,30 @@ def _clear_partial_tp_symbol(state: dict[str, Any], symbol: str) -> None:
     state.setdefault("partial_tp_done", {}).pop(symbol, None)
 
 
+def _signal_ready(state: dict[str, Any], symbol: str, direction: str) -> bool:
+    """
+    같은 방향 신호가 N회 연속일 때만 True.
+    direction: "buy" | "sell"
+    """
+    conf = state.setdefault("signal_confirm", {})
+    row = conf.setdefault(symbol, {"last_signal": "", "buy_count": 0, "sell_count": 0})
+    last_signal = str(row.get("last_signal") or "")
+    if last_signal == direction:
+        key = "buy_count" if direction == "buy" else "sell_count"
+        row[key] = int(row.get(key, 0) or 0) + 1
+    else:
+        row["last_signal"] = direction
+        row["buy_count"] = 1 if direction == "buy" else 0
+        row["sell_count"] = 1 if direction == "sell" else 0
+    need = buy_confirmation_needed() if direction == "buy" else sell_confirmation_needed()
+    key = "buy_count" if direction == "buy" else "sell_count"
+    return int(row.get(key, 0) or 0) >= need
+
+
+def _reset_signal_confirm(state: dict[str, Any], symbol: str) -> None:
+    state.setdefault("signal_confirm", {}).pop(symbol, None)
+
+
 def execute_signals_from_analyst_file(
     api: REST,
     path: Path,
@@ -280,18 +522,15 @@ def execute_signals_from_analyst_file(
     trade_signal: NEW_BUY / ADD_BUY / SELL / HOLD / WAIT
     - 신규 매수: 미보유 + Redis 쿨다운 아님
     - 추가 매수: 보유 + 포지션 가치 ≤ MAX_ADD_POSITION_USD
+    - 신호 확인: 매수/매도 모두 연속 N회 확인 후 실행
     """
     decisions = load_analyst_decisions(path)
     lines: list[str] = []
 
     for row in decisions:
         if row.get("skipped_cooldown"):
-            sym = str(row.get("symbol") or "").strip().upper()
-            lines.append(f"{sym} 스킵 (Redis 매수 후 1h 분석 쿨다운, 분석 미적용)")
             continue
         if row.get("skipped_no_news"):
-            sym = str(row.get("symbol") or "").strip().upper()
-            lines.append(f"{sym} 스킵 (신규 뉴스 없음, 분석·주문 신호 미적용)")
             continue
         if row.get("error"):
             continue
@@ -304,70 +543,115 @@ def execute_signals_from_analyst_file(
 
         if sig == "SELL":
             if sym not in positions:
-                lines.append(f"{sym} 매도 스킵 (보유 없음)")
+                continue
+            if not _signal_ready(state, sym, "sell"):
+                continue
+            age_sec = get_position_entry_age_sec(sym)
+            min_hold = min_hold_sec_for_ai_sell()
+            if age_sec is not None and age_sec < min_hold:
                 continue
             try:
+                if _has_open_order(api, sym, "sell"):
+                    continue
                 pos = positions[sym]
-                mv = float(getattr(pos, "market_value", 0) or 0)
-                qty_close = abs(float(getattr(pos, "qty", 0) or 0))
-                api.close_position(sym)
+                qty_close = float(getattr(pos, "qty", 0) or 0)
+                close_order = _submit_sell_qty_market(api, sym, qty_close, lines)
+                if close_order is None:
+                    continue
+                status, latest = _wait_order_terminal(api, close_order)
                 _clear_partial_tp_symbol(state, sym)
-                lines.append(_format_executed_sell_line(sym, qty_close, mv))
-            except Exception as e:
-                lines.append(f"{sym} 매도 실패 ({e})")
+                line = _sell_result_line(sym, status, latest)
+                if line:
+                    lines.append(line)
+                fq, _ = _order_filled_qty_usd(latest)
+                if fq > 0:
+                    record_sell_success(sym)
+                    clear_position_entry(sym)
+                    _reset_signal_confirm(state, sym)
+            except Exception:
+                pass
             continue
 
         if sig not in ("NEW_BUY", "ADD_BUY"):
+            _reset_signal_confirm(state, sym)
             continue
 
-        notional = buy_notional_from_ai_score(row.get("ai_score"))
+        if not _signal_ready(state, sym, "buy"):
+            continue
+
+        notional = buy_notional_from_ai_score(row.get("ai_score"), sig)
         if notional is None:
-            lines.append(
-                f"{sym} 매수 스킵 (AI 점수 없음 또는 {SCORE_MIN_BUY:.0f}점 미만)",
-            )
             continue
 
         if executor_buys_disabled():
-            lines.append(f"{sym} 매수 스킵 (EXECUTOR_DISABLE_BUYS 활성화 — 매수 주문 전면 비활성)")
             continue
+
+        # Alpaca short 포지션(qty<0)에서 BUY 신호가 오면 먼저 숏을 청산한다.
+        # 기존에는 "이미 보유"로 분류되어 신규 매수가 막힐 수 있었다.
+        if sym in positions:
+            try:
+                cur_qty = float(getattr(positions[sym], "qty", 0) or 0)
+            except (TypeError, ValueError):
+                cur_qty = 0.0
+            if cur_qty < 0:
+                try:
+                    api.close_position(sym)
+                    _clear_partial_tp_symbol(state, sym)
+                except Exception:
+                    pass
+                continue
 
         if sig == "NEW_BUY":
             if is_buy_cooldown_active(sym):
-                lines.append(f"{sym} 신규 매수 스킵 (Redis 매수 후 1h 쿨다운)")
+                continue
+            if is_sell_cooldown_active(sym):
                 continue
             if sym in positions:
-                lines.append(f"{sym} 신규 매수 스킵 (이미 보유)")
+                continue
+            if _has_open_order(api, sym, "buy"):
                 continue
             try:
                 o = _submit_buy_notional_capped(api, sym, notional, lines)
                 if o is None:
                     continue
-                record_buy_success(sym)
+                status, latest = _wait_order_terminal(api, o)
+                fq, _ = _order_filled_qty_usd(latest)
+                if fq > 0:
+                    record_buy_success(sym)
+                    mark_position_entry_if_absent(sym)
+                    _reset_signal_confirm(state, sym)
                 _clear_partial_tp_symbol(state, sym)
-                lines.append(_format_executed_buy_line(sym, o))
-            except Exception as e:
-                lines.append(f"{sym} 신규 매수 실패 ({e})")
+                line = _buy_result_line(sym, status, latest)
+                if line:
+                    lines.append(line)
+            except Exception:
+                pass
             continue
 
         # ADD_BUY
         if sym not in positions:
-            lines.append(f"{sym} 추가 매수 스킵 (미보유)")
             continue
         pos = positions[sym]
         mv = float(getattr(pos, "market_value", 0) or 0)
         if mv > MAX_ADD_POSITION_USD:
-            lines.append(
-                f"{sym} 추가 매수 스킵 (보유 평가액 ${mv:,.0f} > ${MAX_ADD_POSITION_USD:.0f})",
-            )
+            continue
+        if _has_open_order(api, sym, "buy"):
             continue
         try:
             o = _submit_buy_notional_capped(api, sym, notional, lines)
             if o is None:
                 continue
-            record_buy_success(sym)
-            lines.append(_format_executed_buy_line(sym, o))
-        except Exception as e:
-            lines.append(f"{sym} 추가 매수 실패 ({e})")
+            status, latest = _wait_order_terminal(api, o)
+            fq, _ = _order_filled_qty_usd(latest)
+            if fq > 0:
+                record_buy_success(sym)
+                mark_position_entry_if_absent(sym)
+                _reset_signal_confirm(state, sym)
+            line = _buy_result_line(sym, status, latest)
+            if line:
+                lines.append(line)
+        except Exception:
+            pass
 
     _save_tier_state(state)
     return lines
@@ -380,7 +664,7 @@ def check_risk_and_manage_positions(
 ) -> list[str]:
     """
     -5%: Panic 전량 매도.
-    +15% 또는 최신 AI 점수 < 40: 전량 매도.
+    +15% 또는 최신 AI 점수 < 임계값: 전량 매도.
     +7% (1회): 보유 수량의 50% 시장가 매도.
     """
     lines: list[str] = []
@@ -403,32 +687,53 @@ def check_risk_and_manage_positions(
 
         if pct <= STOP_LOSS_PCT:
             try:
-                qty_close = abs(float(getattr(pos, "qty", 0) or 0))
-                api.close_position(sym)
+                close_order = _submit_sell_qty_market(api, sym, qty, lines)
+                if close_order is None:
+                    continue
+                status, latest = _wait_order_terminal(api, close_order)
                 _clear_partial_tp_symbol(state, sym)
-                lines.append(
-                    _format_executed_sell_line(sym, qty_close, mv, "Panic 손절(≤-5%)"),
-                )
-            except Exception as e:
-                lines.append(f"{sym} Panic 손절 실패 ({e})")
+                line = _sell_result_line(sym, status, latest, "Panic 손절(≤-5%)")
+                if line:
+                    lines.append(line)
+                fq, _ = _order_filled_qty_usd(latest)
+                if fq > 0:
+                    record_sell_success(sym)
+                    clear_position_entry(sym)
+                    _reset_signal_confirm(state, sym)
+            except Exception:
+                pass
             continue
 
         ai = get_analyst_ai_score(sym, analyst_path)
-        score_exit = ai is not None and ai < ANALYST_EXIT_SCORE_LT
+        score_exit = ai is not None and ai < analyst_exit_score_lt()
+        if score_exit:
+            age_sec = get_position_entry_age_sec(sym)
+            min_hold = min_hold_sec_for_ai_sell()
+            if age_sec is not None and age_sec < min_hold:
+                score_exit = False
         if pct >= FULL_TP_PCT or score_exit:
             try:
-                qty_close = abs(float(getattr(pos, "qty", 0) or 0))
-                api.close_position(sym)
+                close_order = _submit_sell_qty_market(api, sym, qty, lines)
+                if close_order is None:
+                    continue
+                status, latest = _wait_order_terminal(api, close_order)
                 _clear_partial_tp_symbol(state, sym)
                 parts: list[str] = []
                 if pct >= FULL_TP_PCT:
                     parts.append(f"2차 익절(+{FULL_TP_PCT:.0f}%)")
                 if score_exit and ai is not None:
-                    parts.append(f"분석점수 {ai:.0f}<{ANALYST_EXIT_SCORE_LT:.0f}")
+                    parts.append(f"분석점수 {ai:.0f}<{analyst_exit_score_lt():.0f}")
                 note = " · ".join(parts) if parts else "전량 청산"
-                lines.append(_format_executed_sell_line(sym, qty_close, mv, note))
-            except Exception as e:
-                lines.append(f"{sym} 전량 매도 실패 ({e})")
+                line = _sell_result_line(sym, status, latest, note)
+                if line:
+                    lines.append(line)
+                fq, _ = _order_filled_qty_usd(latest)
+                if fq > 0:
+                    record_sell_success(sym)
+                    clear_position_entry(sym)
+                    _reset_signal_confirm(state, sym)
+            except Exception:
+                pass
             continue
 
         if pct >= PARTIAL_TP_PCT and not partial_done.get(sym, False):
@@ -436,29 +741,26 @@ def check_risk_and_manage_positions(
             if half <= 0:
                 continue
             try:
-                api.close_position(sym, qty=half)
+                close_order = _submit_sell_qty_market(api, sym, half, lines)
+                if close_order is None:
+                    continue
+                status, latest = _wait_order_terminal(api, close_order)
                 partial_done[sym] = True
-                est = mv * PARTIAL_TP_FRACTION
-                lines.append(
-                    _format_executed_sell_line(
-                        sym,
-                        abs(half),
-                        est,
-                        f"1차 익절 50% (수익률 {pct:+.1f}%)",
-                    ),
-                )
-            except Exception as e:
-                lines.append(f"{sym} 1차 익절(50%) 실패 ({e})")
+                line = _sell_result_line(sym, status, latest, f"1차 익절 50% (수익률 {pct:+.1f}%)")
+                if line:
+                    lines.append(line)
+            except Exception:
+                pass
 
     _save_tier_state(state)
     return lines
 
 
-async def run_orders_then_report(path: Path | None = None) -> None:
+async def run_orders_then_report(path: Path | None = None) -> bool:
     load_project_env()
     p = path or ANALYST_OUTPUT_PATH
 
-    def _go() -> tuple[list[str], float, float, list[tuple[str, float]], float | None]:
+    def _go() -> tuple[list[str], float, float, list[tuple[str, float]], float | None, bool]:
         api = _rest()
         if fractional_trading_enabled_from_env():
             ensure_fractional_trading(api)
@@ -466,22 +768,45 @@ async def run_orders_then_report(path: Path | None = None) -> None:
         if path is None:
             ok, msg = validate_same_day_analyst_snapshot_for_orders(p)
             if not ok:
-                exec_lines = [f"매매 신호 미적용: {msg}"]
+                _ = msg
+                exec_lines: list[str] = []
                 eq, bp = account_equity_buying_power(api)
                 pos = api.list_positions()
                 pnls = positions_pnl_list(pos)
                 pup = portfolio_unrealized_pct(pos)
-                return exec_lines, eq, bp, pnls, pup
+                return exec_lines, eq, bp, pnls, pup, False
         exec_lines = execute_signals_from_analyst_file(api, p, st)
         eq, bp = account_equity_buying_power(api)
         pos = api.list_positions()
         pnls = positions_pnl_list(pos)
         pup = portfolio_unrealized_pct(pos)
-        return exec_lines, eq, bp, pnls, pup
+        return exec_lines, eq, bp, pnls, pup, True
 
-    exec_lines, equity, bp, pnls, pup = await asyncio.to_thread(_go)
-    display = exec_lines if exec_lines else ["(주문 없음 또는 analyst 파일/신호 없음)"]
-    await send_miji_report(display, equity, bp, pnls, pup)
+    exec_lines, equity, bp, pnls, pup, applied = await asyncio.to_thread(_go)
+    if exec_lines:
+        await send_miji_report(exec_lines, equity, bp, pnls, pup)
+    return applied
+
+
+async def run_risk_once_then_report(path: Path | None = None) -> list[str]:
+    """리스크 규칙(손절/익절/점수청산) 1회 실행 후 이벤트가 있으면 텔레그램 보고."""
+    load_project_env()
+    ap = path or ANALYST_OUTPUT_PATH
+
+    def _go() -> tuple[list[str], float, float, list[tuple[str, float]], float | None]:
+        api = _rest()
+        st = _load_tier_state()
+        risk_lines = check_risk_and_manage_positions(api, ap, st)
+        eq, bp = account_equity_buying_power(api)
+        pos = api.list_positions()
+        pnls = positions_pnl_list(pos)
+        pup = portfolio_unrealized_pct(pos)
+        return risk_lines, eq, bp, pnls, pup
+
+    risk_lines, equity, bp, pnls, pup = await asyncio.to_thread(_go)
+    if risk_lines:
+        await send_miji_report(risk_lines, equity, bp, pnls, pup)
+    return risk_lines
 
 
 async def wait_until_agents_window_executor() -> None:
@@ -545,7 +870,7 @@ def main() -> None:
     parser.add_argument(
         "--monitor-only",
         action="store_true",
-        help="1분 모니터링 루프만",
+        help="1분 리스크 모니터링 루프만(일반 운용에서는 비권장)",
     )
     parser.add_argument(
         "--analyst-path",
@@ -573,10 +898,11 @@ def main() -> None:
                     await wait_until_agents_window_executor()
                     await monitoring_loop_forever(ap)
             else:
+                # 기본 모드는 대기형. 신호 주문·리스크 점검은 analyst 트리거 경로에서 수행한다.
                 while True:
                     await wait_until_agents_window_executor()
-                    await run_orders_then_report(ap)
-                    await monitoring_loop_forever(ap)
+                    logger.info("대기 모드: 신호/리스크는 analyst 트리거에서 처리")
+                    await asyncio.sleep(60)
         finally:
             listener.stop()
 
